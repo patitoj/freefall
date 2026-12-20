@@ -2,6 +2,7 @@
   "name": "freefall-desktop",
   "displayName": "Freefall Desktop Control (Windows)",
   "version": "0.3.0-antigravity.1",
+  "logo": "assets/logo.png",
   "description": "Control your Windows desktop from Antigravity using Freefall MCP with no external paid LLM API keys: multi-monitor screen capture, Windows UI Automation coordinates, fast clipboard-preserving typing, native confirmation dialogs, and completion alerts.",
   "author": {
     "name": "patitoj",
