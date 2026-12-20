@@ -1731,7 +1731,7 @@ class Session:
     def _ensure_local_capture(self, display: int | None = None) -> None:
         from ..capture.backends import make_backend
         from ..capture.capturer import Capturer
-        from ..capture.displays import pick_display
+        from ..capture.displays import list_displays, pick_display
         from ..capture.gate import ChangeGate
 
         requested = self.active_display if display is None else int(display)
@@ -1739,16 +1739,28 @@ class Session:
             raise ValueError("display index must be >= 0 (0=cursor, 1..N=sorted monitors)")
         if self.capture is not None and display is None:
             return
-        if self.capture is not None and requested == self.active_display:
+
+        if requested > 0:
+            try:
+                available = list_displays()
+            except Exception:
+                available = []
+            if available and requested > len(available):
+                raise ValueError(f"display {requested} out of range (available: 1..{len(available)})")
+
+        target = pick_display(requested)
+        if self.capture is not None and self.capture.display.display_id == target.display_id:
+            self.active_display = requested
             return
         if self.capture is not None:
+            self.idle()
             self.capture.stop()
             self.capture = None
             self.ring = FrameRing(self.cfg.ring_size)
         self.active_display = requested
         self.capture = Capturer(
             make_backend("auto", self.cfg.exclude_bundle_ids),
-            pick_display(requested),
+            target,
             self.clock,
             self.ring,
             fps=self.cfg.fps,
@@ -1785,9 +1797,18 @@ class Session:
                 if self.local:
                     from ..capture.displays import list_displays
 
+                    try:
+                        displays = list_displays()
+                    except Exception:
+                        displays = [f.display] if f.display is not None else []
+                    active_idx = self.active_display
                     if f.display is not None:
+                        for i, d in enumerate(displays, 1):
+                            if d.display_id == f.display.display_id:
+                                active_idx = i
+                                break
                         out["display"] = dict(
-                            index=self.active_display,
+                            index=active_idx,
                             id=f.display.display_id,
                             x=int(f.display.x),
                             y=int(f.display.y),
@@ -1795,7 +1816,6 @@ class Session:
                             height=int(f.display.height_pt),
                             is_main=bool(f.display.is_main),
                         )
-                    displays = list_displays()
                     out["displays"] = [
                         dict(
                             index=i,

@@ -11,19 +11,39 @@ from freefall.capture.gate import downscale
 from freefall.config import Config
 from freefall.server.session import Session
 from freefall.types import DisplayGeometry
-from freefall.uia_win import inspect_foreground_elements, map_rect_to_frame
+from freefall.uia_win import (
+    _UIA_PS_SCRIPT,
+    _rect_intersects_display,
+    inspect_foreground_elements,
+    map_rect_to_frame,
+)
 
 
 class TestUiaWin(unittest.TestCase):
+    def test_script_sets_utf8_dpi_and_cached_native_query(self):
+        self.assertIn("[Console]::OutputEncoding = [System.Text.Encoding]::UTF8", _UIA_PS_SCRIPT)
+        self.assertIn("SetProcessDpiAwarenessContext", _UIA_PS_SCRIPT)
+        self.assertIn("CacheRequest", _UIA_PS_SCRIPT)
+        self.assertIn("IsOffscreenProperty", _UIA_PS_SCRIPT)
+
+    def test_rect_intersects_display_filters_monitors(self):
+        d1 = DisplayGeometry(1, 0, 0, 1920, 1080, 1.0, is_main=True)
+        d2 = DisplayGeometry(2, -1366, 307, 1366, 768, 1.0, is_main=False)
+        self.assertTrue(_rect_intersects_display(100, 100, 900, 700, d1))
+        self.assertFalse(_rect_intersects_display(100, 100, 900, 700, d2))
+        self.assertTrue(_rect_intersects_display(-1200, 350, -200, 900, d2))
+        self.assertFalse(_rect_intersects_display(-1200, 350, -200, 900, d1))
+
     def test_map_rect_primary_display_scales_to_jpeg(self):
         d1 = DisplayGeometry(1, 0, 0, 1920, 1080, 1.0, is_main=True)
         el = map_rect_to_frame(
-            {"type": "Button", "name": "OK", "left": 960, "top": 540, "width": 150, "height": 45},
+            {"type": "Button", "name": "Configuración", "left": 960, "top": 540, "width": 150, "height": 45},
             d1,
             1280,
             720,
         )
         self.assertIsNotNone(el)
+        self.assertEqual(el["name"], "Configuración")
         self.assertEqual((el["x"], el["y"], el["w"], el["h"]), (640, 360, 100, 30))
         self.assertEqual((el["cx"], el["cy"]), (690, 375))
         self.assertNotIn("password", el)
@@ -49,13 +69,15 @@ class TestUiaWin(unittest.TestCase):
         )
         self.assertIsNone(off)
 
-    def test_inspect_uses_env_vars_and_handles_single_element_object(self):
+    def test_inspect_uses_env_vars_and_handles_spanish_utf8_and_single_element(self):
         d1 = DisplayGeometry(1, 0, 0, 1920, 1080, 1.0, is_main=True)
         fake_stdout = json.dumps(
             {
-                "window": "TestApp",
-                "elements": {"type": "Button", "name": "Save", "left": 0, "top": 0, "width": 192, "height": 108},
-            }
+                "window": "Configuración — Menú",
+                "elements": {"type": "Button", "name": "Atrás", "left": 0, "top": 0, "width": 192, "height": 108},
+                "truncated": True,
+            },
+            ensure_ascii=False,
         )
         fake_proc = MagicMock(returncode=0, stdout=fake_stdout)
         with (
@@ -63,9 +85,10 @@ class TestUiaWin(unittest.TestCase):
             patch("freefall.uia_win.subprocess.run", return_value=fake_proc) as run_mock,
         ):
             res = inspect_foreground_elements(d1, 1280, 720, max_elements=50, hwnd=12345)
-        self.assertEqual(res["window"], "TestApp")
+        self.assertEqual(res["window"], "Configuración — Menú")
         self.assertEqual(len(res["elements"]), 1)
-        self.assertEqual(res["elements"][0]["name"], "Save")
+        self.assertEqual(res["elements"][0]["name"], "Atrás")
+        self.assertTrue(res["truncated"])
         env = run_mock.call_args.kwargs["env"]
         argv = " ".join(run_mock.call_args.args[0])
         self.assertEqual(env["FREEFALL_UIA_HWND"], "12345")
@@ -74,10 +97,11 @@ class TestUiaWin(unittest.TestCase):
 
 
 class TestMultiMonitorObserve(unittest.IsolatedAsyncioTestCase):
-    async def test_observe_switches_monitors_and_includes_ui_only_when_requested(self):
+    async def test_observe_switches_monitors_validates_bounds_and_updates_cursor_display(self):
         d1 = DisplayGeometry(1, 0, 0, 1920, 1080, 1.0, is_main=True)
         d2 = DisplayGeometry(2, -1366, 307, 1366, 768, 1.0, is_main=False)
         displays = [d1, d2]
+        cursor_target = [d1]
 
         class FakeBackend:
             name = "synthetic"
@@ -91,6 +115,8 @@ class TestMultiMonitorObserve(unittest.IsolatedAsyncioTestCase):
             return self
 
         def fake_pick(index=0):
+            if index == 0:
+                return cursor_target[0]
             return d2 if index == 2 else d1
 
         fake_ui = {"window": "Notepad", "elements": [{"type": "Edit", "name": "", "cx": 100, "cy": 100}]}
@@ -104,24 +130,33 @@ class TestMultiMonitorObserve(unittest.IsolatedAsyncioTestCase):
         ):
             s = Session(Config(max_edge=64))
             try:
+                # Default display=0 resolves to display 1 and reports true 1-based index=1
                 r1 = await s.call("observe")
                 self.assertEqual(r1["display"]["id"], 1)
+                self.assertEqual(r1["display"]["index"], 1)
                 self.assertEqual(len(r1["displays"]), 2)
                 self.assertNotIn("ui", r1)
                 uia_mock.assert_not_called()
 
+                # Moving cursor to display 2 and calling observe(display=0) actually switches!
+                cursor_target[0] = d2
                 old_cap = s.capture
-                old_ring = s.ring
-                r2 = await s.call("observe", display=2, include_ui=True)
+                r_cursor = await s.call("observe", display=0)
                 self.assertIsNot(s.capture, old_cap)
-                self.assertIsNot(s.ring, old_ring)
-                self.assertEqual(r2["display"]["id"], 2)
-                self.assertEqual(r2["display"]["x"], -1366)
-                self.assertEqual(r2["ui"], fake_ui)
+                self.assertEqual(r_cursor["display"]["id"], 2)
+                self.assertEqual(r_cursor["display"]["index"], 2)
+
+                # Explicit display=1 + include_ui=True
+                r_ui = await s.call("observe", display=1, include_ui=True)
+                self.assertEqual(r_ui["display"]["id"], 1)
+                self.assertEqual(r_ui["ui"], fake_ui)
                 uia_mock.assert_called_once()
 
+                # Negative or out-of-range display raises clear ValueError
                 with self.assertRaises(ValueError):
                     await s.call("observe", display=-1)
+                with self.assertRaisesRegex(ValueError, "out of range"):
+                    await s.call("observe", display=5)
             finally:
                 await s.close()
 

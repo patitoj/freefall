@@ -2,8 +2,9 @@
 
 Uses built-in .NET UIAutomationClient via a fully static PowerShell script
 (zero extra Python dependencies, no string interpolation of external input).
-Coordinates are mapped into the active frame's JPEG pixel space so callers
-can pass `cx`, `cy` directly to `freefall_act` click commands.
+Coordinates are captured in Per-Monitor-V2 physical pixels and mapped into the
+active frame's JPEG pixel space so callers can pass `cx`, `cy` directly to
+`freefall_act` click commands.
 """
 
 from __future__ import annotations
@@ -16,28 +17,54 @@ import sys
 from ctypes import wintypes
 from typing import Any
 
+from ._win32 import ensure_dpi_aware
 from .types import DisplayGeometry
 
 CREATE_NO_WINDOW = 0x08000000
+DWMWA_CLOAKED = 14
 DEFAULT_MAX_ELEMENTS = 80
-DEFAULT_TIMEOUT_S = 6.0
+DEFAULT_TIMEOUT_S = 5.0
 
-# Static PowerShell script: reads HWND and max count strictly from environment.
+# Static PowerShell script: reads HWND and max count strictly from environment
+# variables. Forces UTF-8 stdout (PowerShell 5.1 defaults to OEM codepages like
+# CP850, which would corrupt Spanish accents), enables Per-Monitor-V2 DPI awareness
+# so BoundingRectangle matches physical display pixels, and uses a single cached
+# FindAll query (CacheRequest + IsOffscreen/IsEnabled native filter) for speed.
 _UIA_PS_SCRIPT = r"""
 $ErrorActionPreference = 'Stop'
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+$OutputEncoding = [System.Text.Encoding]::UTF8
+
+Add-Type -TypeDefinition @"
+using System;
+using System.Runtime.InteropServices;
+public static class FreefallDpi {
+    [DllImport("user32.dll")] public static extern bool SetProcessDpiAwarenessContext(IntPtr value);
+    [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
+}
+"@
+try {
+    if (-not [FreefallDpi]::SetProcessDpiAwarenessContext([IntPtr](-4))) {
+        [void][FreefallDpi]::SetProcessDPIAware()
+    }
+} catch {
+    try { [void][FreefallDpi]::SetProcessDPIAware() } catch {}
+}
+
 Add-Type -AssemblyName UIAutomationClient
 Add-Type -AssemblyName UIAutomationTypes
 
 $hwndVal = [Int64]$env:FREEFALL_UIA_HWND
 $maxItems = [int]$env:FREEFALL_UIA_MAX
+
 if ($hwndVal -le 0) {
     Write-Output '{"window":"","elements":[]}'
     exit 0
 }
 
-$el = [System.Windows.Automation.AutomationElement]::FromHandle([IntPtr]$hwndVal)
+$root = [System.Windows.Automation.AutomationElement]::FromHandle([IntPtr]$hwndVal)
 $winTitle = ''
-try { $winTitle = $el.Current.Name } catch {}
+try { $winTitle = $root.Current.Name } catch {}
 
 $wanted = @(
     [System.Windows.Automation.ControlType]::Button,
@@ -58,14 +85,32 @@ $typeConds = $wanted | ForEach-Object {
     )
 }
 $orCond = New-Object System.Windows.Automation.OrCondition($typeConds)
-$nodes = $el.FindAll([System.Windows.Automation.TreeScope]::Descendants, $orCond)
+$visibleCond = New-Object System.Windows.Automation.AndCondition(
+    $orCond,
+    (New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::IsOffscreenProperty, $false)),
+    (New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::IsEnabledProperty, $true))
+)
 
+$cache = New-Object System.Windows.Automation.CacheRequest
+$cache.Add([System.Windows.Automation.AutomationElement]::NameProperty)
+$cache.Add([System.Windows.Automation.AutomationElement]::ControlTypeProperty)
+$cache.Add([System.Windows.Automation.AutomationElement]::BoundingRectangleProperty)
+$cache.Add([System.Windows.Automation.AutomationElement]::IsPasswordProperty)
+$cache.TreeScope = [System.Windows.Automation.TreeScope]::Element
+
+$scope = $cache.Activate()
+try {
+    $nodes = $root.FindAll([System.Windows.Automation.TreeScope]::Descendants, $visibleCond)
+} finally {
+    $scope.Dispose()
+}
+
+$namelessOk = @('Edit', 'ComboBox', 'CheckBox', 'RadioButton')
 $items = New-Object System.Collections.Generic.List[object]
 for ($i = 0; $i -lt $nodes.Count -and $items.Count -lt $maxItems; $i++) {
     $c = $nodes.Item($i)
     try {
-        $cur = $c.Current
-        if ($cur.IsOffscreen -or -not $cur.IsEnabled) { continue }
+        $cur = $c.Cached
         $isPwd = $false
         try { $isPwd = [bool]$cur.IsPassword } catch {}
         $r = $cur.BoundingRectangle
@@ -76,7 +121,7 @@ for ($i = 0; $i -lt $nodes.Count -and $items.Count -lt $maxItems; $i++) {
             $name = ($cur.Name -replace '[\x00-\x1F\x7F]', ' ').Trim()
             if ($name.Length -gt 80) { $name = $name.Substring(0, 80) }
         }
-        if (-not $name -and $typeName -notin @('Edit', 'ComboBox', 'CheckBox', 'RadioButton')) { continue }
+        if (-not $name -and ($namelessOk -notcontains $typeName)) { continue }
         $items.Add([pscustomobject]@{
             type = $typeName
             name = $name
@@ -94,19 +139,74 @@ for ($i = 0; $i -lt $nodes.Count -and $items.Count -lt $maxItems; $i++) {
 [pscustomobject]@{
     window = (($winTitle -replace '[\x00-\x1F\x7F]', ' ').Trim())
     elements = $items
+    truncated = ($nodes.Count -gt $items.Count -and $items.Count -ge $maxItems)
 } | ConvertTo-Json -Compress -Depth 4
 """
 
 
-def _foreground_hwnd() -> int:
+def _rect_intersects_display(left: int, top: int, right: int, bottom: int, display: DisplayGeometry) -> bool:
+    cl = max(float(left), float(display.x))
+    ct = max(float(top), float(display.y))
+    cr = min(float(right), float(display.x) + float(display.width_pt))
+    cb = min(float(bottom), float(display.y) + float(display.height_pt))
+    return (cr - cl) >= 20 and (cb - ct) >= 20
+
+
+def _window_for_display(display: DisplayGeometry) -> int:
+    """Return the foreground HWND if it overlaps `display`, else the topmost visible
+    non-minimized, non-cloaked top-level window intersecting `display`."""
     if sys.platform != "win32":
         return 0
     try:
+        ensure_dpi_aware()
         user32 = ctypes.WinDLL("user32", use_last_error=True)
+        dwmapi = ctypes.WinDLL("dwmapi", use_last_error=True)
         user32.GetForegroundWindow.argtypes = []
         user32.GetForegroundWindow.restype = wintypes.HWND
-        hwnd = user32.GetForegroundWindow()
-        return int(hwnd) if hwnd else 0
+        user32.GetWindowRect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
+        user32.GetWindowRect.restype = wintypes.BOOL
+        user32.IsWindowVisible.argtypes = [wintypes.HWND]
+        user32.IsWindowVisible.restype = wintypes.BOOL
+        user32.IsIconic.argtypes = [wintypes.HWND]
+        user32.IsIconic.restype = wintypes.BOOL
+        user32.GetWindowTextLengthW.argtypes = [wintypes.HWND]
+        user32.GetWindowTextLengthW.restype = ctypes.c_int
+
+        def _is_cloaked(hwnd: int) -> bool:
+            cloaked = wintypes.DWORD(0)
+            hr = dwmapi.DwmGetWindowAttribute(
+                wintypes.HWND(hwnd),
+                wintypes.DWORD(DWMWA_CLOAKED),
+                ctypes.byref(cloaked),
+                ctypes.sizeof(cloaked),
+            )
+            return hr == 0 and cloaked.value != 0
+
+        def _matches_display(hwnd: int) -> bool:
+            if not hwnd or not user32.IsWindowVisible(hwnd) or user32.IsIconic(hwnd):
+                return False
+            if _is_cloaked(hwnd):
+                return False
+            rect = wintypes.RECT()
+            if not user32.GetWindowRect(hwnd, ctypes.byref(rect)):
+                return False
+            return _rect_intersects_display(rect.left, rect.top, rect.right, rect.bottom, display)
+
+        fg = int(user32.GetForegroundWindow() or 0)
+        if fg and _matches_display(fg):
+            return fg
+
+        found: list[int] = []
+
+        @ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+        def enum_cb(hwnd: int, _lparam: int) -> bool:
+            if user32.GetWindowTextLengthW(hwnd) > 0 and _matches_display(hwnd):
+                found.append(int(hwnd))
+                return False
+            return True
+
+        user32.EnumWindows(enum_cb, 0)
+        return found[0] if found else fg
     except Exception:
         return 0
 
@@ -142,10 +242,10 @@ def map_rect_to_frame(
 
     sx = frame_width / disp_w
     sy = frame_height / disp_h
-    fx = int(round((cl - disp_left) * sx))
-    fy = int(round((ct - disp_top) * sy))
-    fw = max(1, int(round((cr - cl) * sx)))
-    fh = max(1, int(round((cb - ct) * sy)))
+    fx = max(0, min(frame_width - 1, int(round((cl - disp_left) * sx))))
+    fy = max(0, min(frame_height - 1, int(round((ct - disp_top) * sy))))
+    fw = max(1, min(frame_width - fx, int(round((cr - cl) * sx))))
+    fh = max(1, min(frame_height - fy, int(round((cb - ct) * sy))))
     return {
         "type": str(rect.get("type", "")),
         "name": str(rect.get("name", "")),
@@ -153,8 +253,8 @@ def map_rect_to_frame(
         "y": fy,
         "w": fw,
         "h": fh,
-        "cx": fx + fw // 2,
-        "cy": fy + fh // 2,
+        "cx": min(frame_width - 1, fx + fw // 2),
+        "cy": min(frame_height - 1, fy + fh // 2),
         **({"password": True} if rect.get("password") else {}),
     }
 
@@ -168,11 +268,12 @@ def inspect_foreground_elements(
     timeout_s: float = DEFAULT_TIMEOUT_S,
     hwnd: int | None = None,
 ) -> dict[str, Any]:
-    """Return foreground window title and visible interactive UI elements mapped to JPEG pixels."""
+    """Return the topmost window on `display` and its visible interactive UI elements
+    mapped into JPEG pixel coordinates."""
     if sys.platform != "win32":
         return {"window": "", "elements": [], "note": "UI Automation is Windows-only"}
 
-    target_hwnd = _foreground_hwnd() if hwnd is None else int(hwnd)
+    target_hwnd = _window_for_display(display) if hwnd is None else int(hwnd)
     if target_hwnd <= 0:
         return {"window": "", "elements": []}
 
@@ -217,7 +318,10 @@ def inspect_foreground_elements(
         if el is not None:
             mapped.append(el)
 
-    return {
+    out: dict[str, Any] = {
         "window": str(data.get("window", "")),
         "elements": mapped,
     }
+    if data.get("truncated"):
+        out["truncated"] = True
+    return out
