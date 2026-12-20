@@ -46,11 +46,8 @@ if (-not (Test-Path $freefallExe)) {
 }
 
 Write-Host "[3/3] Installing Antigravity plugin into $pluginDest ..."
-if (Test-Path $pluginDest) {
-    Remove-Item -Recurse -Force $pluginDest
-}
-New-Item -ItemType Directory -Force -Path (Split-Path $pluginDest -Parent) | Out-Null
-Copy-Item -Recurse -Force $pluginSrc $pluginDest
+New-Item -ItemType Directory -Force -Path $pluginDest | Out-Null
+Copy-Item -Path (Join-Path $pluginSrc '*') -Destination $pluginDest -Recurse -Force
 
 # Write exact local executable path into the installed plugin copy (forward slashes for JSON).
 $mcpConfigPath = Join-Path $pluginDest 'mcp_config.json'
