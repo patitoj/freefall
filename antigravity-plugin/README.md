@@ -14,4 +14,4 @@ Run the installer from the root of this repository:
 powershell -ExecutionPolicy Bypass -File scripts\install-antigravity-plugin.ps1
 ```
 
-See [README_ANTIGRAVITY.md](../README_ANTIGRAVITY.md) for full documentation, environment variables, and safety details.
+See [README.md](../README.md) for full documentation, environment variables, and safety details.
