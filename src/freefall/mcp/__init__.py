@@ -134,9 +134,16 @@ def build(bridge=None, host="127.0.0.1", port=8766, *, http=False):
     )
 
     @m.tool()
-    async def freefall_observe():
-        """Return the latest JPEG, frame sequence, mode, label and task states."""
-        data = await bridge.call("observe")
+    async def freefall_observe(display: int | None = None, include_ui: bool = False):
+        """Return the latest JPEG, frame sequence, mode, label, displays, and task states.
+        Set `display` (0=cursor, 1..N=sorted monitors, main first) to capture a specific monitor.
+        Set `include_ui=True` on Windows to also return foreground UI Automation elements mapped to JPEG pixels."""
+        args = {}
+        if display is not None:
+            args["display"] = display
+        if include_ui:
+            args["include_ui"] = True
+        data = await bridge.call("observe", **args)
         jpeg = data.pop("jpeg")
         return [
             TextContent(type="text", text=json.dumps(data)),

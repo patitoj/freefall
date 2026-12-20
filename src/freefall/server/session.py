@@ -326,6 +326,7 @@ class Session:
         self.early = None
         self.warming = None  # the chosen provider getting ready (warm_provider)
         self.display = 0
+        self.active_display = getattr(cfg, "display", 0)
         self.live = None
         # Live start attempts so far: a late stop of an older Live reports its
         # end only when no newer attempt came since (live_stop, public #1374).
@@ -1727,25 +1728,42 @@ class Session:
                     await self.warming
             await self.stop(False)
 
+    def _ensure_local_capture(self, display: int | None = None) -> None:
+        from ..capture.backends import make_backend
+        from ..capture.capturer import Capturer
+        from ..capture.displays import pick_display
+        from ..capture.gate import ChangeGate
+
+        requested = self.active_display if display is None else int(display)
+        if requested < 0:
+            raise ValueError("display index must be >= 0 (0=cursor, 1..N=sorted monitors)")
+        if self.capture is not None and display is None:
+            return
+        if self.capture is not None and requested == self.active_display:
+            return
+        if self.capture is not None:
+            self.capture.stop()
+            self.capture = None
+            self.ring = FrameRing(self.cfg.ring_size)
+        self.active_display = requested
+        self.capture = Capturer(
+            make_backend("auto", self.cfg.exclude_bundle_ids),
+            pick_display(requested),
+            self.clock,
+            self.ring,
+            fps=self.cfg.fps,
+            max_edge=self.cfg.max_edge,
+            jpeg_quality=self.cfg.jpeg_quality,
+            gate=ChangeGate(self.cfg.change_threshold, self.cfg.heartbeat_s),
+        ).start()
+
     async def call(self, op, **args):
         if self.local and op == "run_task":
             self.validate_mode(args.get("mode") or self.mode)
-        if self.local and op in ("observe", "run_task", "act", "decide") and not self.capture:
-            from ..capture.backends import make_backend
-            from ..capture.capturer import Capturer
-            from ..capture.displays import pick_display
-            from ..capture.gate import ChangeGate
-
-            self.capture = Capturer(
-                make_backend("auto", self.cfg.exclude_bundle_ids),
-                pick_display(self.cfg.display),
-                self.clock,
-                self.ring,
-                fps=self.cfg.fps,
-                max_edge=self.cfg.max_edge,
-                jpeg_quality=self.cfg.jpeg_quality,
-                gate=ChangeGate(self.cfg.change_threshold, self.cfg.heartbeat_s),
-            ).start()
+        if self.local and op == "observe" and args.get("display") is not None:
+            self._ensure_local_capture(args.get("display"))
+        elif self.local and op in ("observe", "run_task", "act", "decide") and not self.capture:
+            self._ensure_local_capture()
         if self.local and op in ("act", "decide") and not await self.ring.wait_first():
             raise ValueError("no screen frame")
         if op in ("act", "observe", "decide") and self.frames_held is not None:
@@ -1757,13 +1775,49 @@ class Session:
                     raise ValueError("no screen frame")
                 await self.fresh()
                 f = self.ring.newest()
-                return dict(
+                out = dict(
                     jpeg=f.b64(),
                     seq=f.seq,
                     label=self.status,
                     mode=self.mode,
                     tasks=await self.call("tasks"),
                 )
+                if self.local:
+                    from ..capture.displays import list_displays
+
+                    if f.display is not None:
+                        out["display"] = dict(
+                            index=self.active_display,
+                            id=f.display.display_id,
+                            x=int(f.display.x),
+                            y=int(f.display.y),
+                            width=int(f.display.width_pt),
+                            height=int(f.display.height_pt),
+                            is_main=bool(f.display.is_main),
+                        )
+                    displays = list_displays()
+                    out["displays"] = [
+                        dict(
+                            index=i,
+                            id=d.display_id,
+                            x=int(d.x),
+                            y=int(d.y),
+                            width=int(d.width_pt),
+                            height=int(d.height_pt),
+                            is_main=bool(d.is_main),
+                        )
+                        for i, d in enumerate(displays, 1)
+                    ]
+                    if args.get("include_ui") and f.display is not None:
+                        from ..uia_win import inspect_foreground_elements
+
+                        out["ui"] = await asyncio.to_thread(
+                            inspect_foreground_elements,
+                            f.display,
+                            f.width,
+                            f.height,
+                        )
+                return out
             case "tasks":
                 return [self.describe_mcp(t) for t in self.tasks.list()]
             case "task_status":
