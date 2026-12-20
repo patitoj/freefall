@@ -201,26 +201,26 @@ class WireGate(SafetyGate):
     async def finalize(self, cmd, v):
         # In standalone Windows local-live MCP mode, keep smooth non-modal typing
         # while still requiring the native confirmation dialog for high-risk actions
-        # (delete/close/quit/shell/credentials/payment/send), even when general
-        # unknown-focus confirmations are off.
+        # (delete/shell/credentials/payment/send). Skip CLOSE_COMBOS here because
+        # SafetyGate.ordered_verdict preserves them as "confirm" and super().finalize
+        # already calls self.ask() once (avoiding a double confirmation prompt).
         if (
             self.s.local
             and self.s.mode == "drive"
             and not self.confirmations
             and v.action == "confirm"
+            and not self.closes(cmd)
             and any(
                 kw in (v.reason or "").lower()
-                for kw in ("delete", "erase", "remove", "quit", "close", "shell", "credential", "password", "payment", "purchase", "send")
+                for kw in ("delete", "erase", "remove", "shell", "credential", "password", "payment", "purchase", "send")
             )
         ):
             approved = await self.ask(cmd, v)
-            if not approved:
-                from ..safety.gate import Verdict
+            from ..safety.gate import Verdict
 
+            if not approved:
                 v = Verdict("deny", f"declined by user ({v.reason})", v.risk, v.decision_ms, v.backend)
             else:
-                from ..safety.gate import Verdict
-
                 v = Verdict("allow", f"confirmed by user ({v.reason})", v.risk, v.decision_ms, v.backend)
         v = self.ordered_verdict(cmd, v)
         s = self.s

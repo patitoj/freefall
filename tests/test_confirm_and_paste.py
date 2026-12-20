@@ -110,6 +110,35 @@ def test_high_risk_verdict_allows_when_user_clicks_yes(monkeypatch):
     asyncio.run(run())
 
 
+def test_close_shortcut_prompts_native_confirm_exactly_once(monkeypatch):
+    brain_host.as_brain_host(monkeypatch, "windows")
+    fake_monitor = MagicMock()
+    fake_monitor.start.return_value = fake_monitor
+    fake_monitor.error = None
+
+    async def run():
+        with (
+            patch.dict(os.environ, {"FREEFALL_MCP_LOCAL_LIVE": "1"}, clear=False),
+            patch("freefall.server.session.UserInputMonitor", return_value=fake_monitor),
+            patch("freefall.server.dispatch.sys.platform", "win32"),
+            patch("freefall.confirm_win.confirm_action_win", return_value=True) as confirm_mock,
+        ):
+            s = Session(Config())
+            try:
+                s.platform = "windows"
+                s.cmd_id = "c_000000000001"
+                await s.call("set_mode", mode="drive")
+                gate = WireGate(s, decider=None)
+                cmd = parse_line("press ctrl+w")
+                v = await gate.finalize(cmd, Verdict("confirm", "closes window/tab"))
+                confirm_mock.assert_called_once()
+                assert v.action == "allow"
+            finally:
+                await s.close()
+
+    asyncio.run(run())
+
+
 class TestWireGateLocalNativeConfirm(unittest.IsolatedAsyncioTestCase):
     async def test_monitor_startup_error_refuses_drive_mode(self):
         bad_monitor = MagicMock()
@@ -151,7 +180,7 @@ class TestWindowsClipboardPaste(unittest.TestCase):
             GlobalLock=lambda h: 2002,
             GlobalUnlock=lambda h: True,
         )
-        b._set_clipboard_unicode = lambda text: written.append(text) or True
+        b._set_clipboard_unicode = lambda text, *, transient=False: written.append((text, transient)) or True
         b._dispatch = dispatched.extend
         return b, written, dispatched, emptied
 
@@ -164,9 +193,24 @@ class TestWindowsClipboardPaste(unittest.TestCase):
         ):
             b.post(OSEvent("unicode", text=long_text))
 
-        # Wrote pasted text, sent Ctrl+V (4 VK events), then restored original clipboard
-        self.assertEqual(written, [long_text, "clipboard original"])
+        # Wrote transient pasted text, sent Ctrl+V (4 VK events), then restored original clipboard
+        self.assertEqual(written, [(long_text, True), ("clipboard original", False)])
         self.assertEqual([d.ki.wVk for d in dispatched], [W.VK_NAMES["control"], W.VK_NAMES["v"], W.VK_NAMES["v"], W.VK_NAMES["control"]])
+
+    def test_open_clipboard_retries_on_transient_lock(self):
+        b, written, _, _ = self._make_fake_backend(fmt_count=0, has_unicode=False)
+        calls = {"n": 0}
+
+        def flaky_open(_hwnd):
+            calls["n"] += 1
+            return calls["n"] >= 3  # fails twice, succeeds on 3rd try
+
+        b._user32.OpenClipboard = flaky_open
+        long_text = "Texto largo que supera una contención breve del portapapeles."
+        with patch("freefall.act.windows.time.sleep"):
+            b.post(OSEvent("unicode", text=long_text))
+        self.assertEqual(written, [(long_text, True)])
+        self.assertGreaterEqual(calls["n"], 3)
 
     def test_preserves_non_text_clipboard_by_falling_back_to_typing(self):
         # Clipboard holds an image (fmt_count=2, has_unicode=False): must NOT clobber!

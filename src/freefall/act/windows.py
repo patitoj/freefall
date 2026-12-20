@@ -226,6 +226,8 @@ class WindowsBackend:
         self._user32.GetClipboardData.restype = wintypes.HANDLE
         self._user32.SetClipboardData.argtypes = [wintypes.UINT, wintypes.HANDLE]
         self._user32.SetClipboardData.restype = wintypes.HANDLE
+        self._user32.RegisterClipboardFormatW.argtypes = [wintypes.LPCWSTR]
+        self._user32.RegisterClipboardFormatW.restype = wintypes.UINT
         self._kernel32.GlobalAlloc.argtypes = [wintypes.UINT, ctypes.c_size_t]
         self._kernel32.GlobalAlloc.restype = wintypes.HGLOBAL
         self._kernel32.GlobalLock.argtypes = [wintypes.HGLOBAL]
@@ -278,7 +280,43 @@ class WindowsBackend:
         tid = get_tid(hwnd, None) if hwnd else 0
         return get_hkl(tid)
 
-    def _set_clipboard_unicode(self, text: str) -> bool:
+    def _open_clipboard_retry(self, attempts: int = 5, delay_s: float = 0.015) -> bool:
+        for i in range(attempts):
+            if self._user32.OpenClipboard(None):
+                return True
+            if i + 1 < attempts:
+                time.sleep(delay_s)
+        return False
+
+    def _mark_clipboard_transient(self) -> None:
+        """Ask Windows 10/11 Clipboard History (Win+V) and Cloud Sync to ignore our temporary paste."""
+        reg = getattr(self._user32, "RegisterClipboardFormatW", None)
+        if not reg:
+            return
+        zero = (0).to_bytes(4, "little")
+        for fmt_name in (
+            "ExcludeClipboardContentFromMonitorProcessing",
+            "CanIncludeInClipboardHistory",
+            "CanUploadToCloudClipboard",
+        ):
+            fmt = int(reg(fmt_name))
+            if not fmt:
+                continue
+            hmem = self._kernel32.GlobalAlloc(GMEM_MOVEABLE, len(zero))
+            if not hmem:
+                continue
+            ptr = self._kernel32.GlobalLock(hmem)
+            if not ptr:
+                self._kernel32.GlobalFree(hmem)
+                continue
+            try:
+                ctypes.memmove(ptr, zero, len(zero))
+            finally:
+                self._kernel32.GlobalUnlock(hmem)
+            if not self._user32.SetClipboardData(fmt, hmem):
+                self._kernel32.GlobalFree(hmem)
+
+    def _set_clipboard_unicode(self, text: str, *, transient: bool = False) -> bool:
         """Write UTF-16LE NUL-terminated text to an already-open clipboard."""
         encoded = (text + "\x00").encode("utf-16-le")
         hmem = self._kernel32.GlobalAlloc(GMEM_MOVEABLE, len(encoded))
@@ -296,6 +334,8 @@ class WindowsBackend:
         if not self._user32.SetClipboardData(CF_UNICODETEXT, hmem):
             self._kernel32.GlobalFree(hmem)
             return False
+        if transient:
+            self._mark_clipboard_transient()
         return True
 
     def _try_clipboard_paste(self, text: str) -> bool:
@@ -315,7 +355,7 @@ class WindowsBackend:
 
         had_text = False
         saved_text: str | None = None
-        if not u32.OpenClipboard(None):
+        if not self._open_clipboard_retry():
             return False
         try:
             has_unicode = bool(u32.IsClipboardFormatAvailable(CF_UNICODETEXT))
@@ -333,7 +373,7 @@ class WindowsBackend:
                         finally:
                             k32.GlobalUnlock(handle)
             win_text = text.replace("\n", "\r\n")
-            if not self._set_clipboard_unicode(win_text):
+            if not self._set_clipboard_unicode(win_text, transient=True):
                 return False
         except Exception:
             return False
@@ -350,10 +390,10 @@ class WindowsBackend:
             time.sleep(PASTE_SETTLE_S)
             return True
         finally:
-            if u32.OpenClipboard(None):
+            if self._open_clipboard_retry():
                 try:
                     if had_text and saved_text is not None:
-                        self._set_clipboard_unicode(saved_text)
+                        self._set_clipboard_unicode(saved_text, transient=False)
                     else:
                         u32.EmptyClipboard()
                 except Exception:

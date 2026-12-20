@@ -162,6 +162,9 @@ def _window_for_display(display: DisplayGeometry) -> int:
         ensure_dpi_aware()
         user32 = ctypes.WinDLL("user32", use_last_error=True)
         dwmapi = ctypes.WinDLL("dwmapi", use_last_error=True)
+        enum_proc_t = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+        user32.EnumWindows.argtypes = [enum_proc_t, wintypes.LPARAM]
+        user32.EnumWindows.restype = wintypes.BOOL
         user32.GetForegroundWindow.argtypes = []
         user32.GetForegroundWindow.restype = wintypes.HWND
         user32.GetWindowRect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
@@ -172,6 +175,13 @@ def _window_for_display(display: DisplayGeometry) -> int:
         user32.IsIconic.restype = wintypes.BOOL
         user32.GetWindowTextLengthW.argtypes = [wintypes.HWND]
         user32.GetWindowTextLengthW.restype = ctypes.c_int
+        dwmapi.DwmGetWindowAttribute.argtypes = [
+            wintypes.HWND,
+            wintypes.DWORD,
+            ctypes.c_void_p,
+            wintypes.DWORD,
+        ]
+        dwmapi.DwmGetWindowAttribute.restype = ctypes.c_long
 
         def _is_cloaked(hwnd: int) -> bool:
             cloaked = wintypes.DWORD(0)
@@ -199,7 +209,7 @@ def _window_for_display(display: DisplayGeometry) -> int:
 
         found: list[int] = []
 
-        @ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+        @enum_proc_t
         def enum_cb(hwnd: int, _lparam: int) -> bool:
             if user32.GetWindowTextLengthW(hwnd) > 0 and _matches_display(hwnd):
                 found.append(int(hwnd))

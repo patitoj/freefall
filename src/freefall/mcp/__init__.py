@@ -222,7 +222,12 @@ def build(bridge=None, host="127.0.0.1", port=8766, *, http=False):
             """Play a Windows chime, show a desktop notification, and bring Antigravity to the front."""
             from ..notify_win import notify_done
 
-            return notify_done(title=title, message=message, focus_antigravity=focus_antigravity)
+            return await asyncio.to_thread(
+                notify_done,
+                title=title,
+                message=message,
+                focus_antigravity=focus_antigravity,
+            )
 
     return m
 
