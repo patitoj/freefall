@@ -1,0 +1,13 @@
+{
+  "mcpServers": {
+    "freefall-desktop": {
+      "command": "freefall",
+      "args": [
+        "mcp"
+      ],
+      "env": {
+        "FREEFALL_MCP_LOCAL_LIVE": "1"
+      }
+    }
+  }
+}

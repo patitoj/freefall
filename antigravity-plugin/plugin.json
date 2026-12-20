@@ -1,0 +1,20 @@
+{
+  "name": "freefall-desktop",
+  "displayName": "Freefall Desktop Control (Windows)",
+  "version": "0.3.0-antigravity.1",
+  "description": "Control your Windows desktop from Antigravity using Freefall MCP with no external paid LLM API keys: multi-monitor screen capture, Windows UI Automation coordinates, fast clipboard-preserving typing, native confirmation dialogs, and completion alerts.",
+  "author": {
+    "name": "patitoj",
+    "url": "https://github.com/patitoj"
+  },
+  "homepage": "https://github.com/patitoj/freefall/blob/feat/antigravity-mcp/README_ANTIGRAVITY.md",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/patitoj/freefall"
+  },
+  "suggestedPrompts": [
+    "Observe my screen with Freefall and list the open windows and monitors",
+    "Open Windows Calculator, inspect its buttons with UI Automation, and compute 7 x 6",
+    "Check my secondary monitor with Freefall and summarize what is on screen"
+  ]
+}
