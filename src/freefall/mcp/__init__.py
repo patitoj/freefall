@@ -17,6 +17,7 @@ from pydantic import BaseModel, Field
 
 from ..config import load_config
 from ..server import Session, socket_path
+from ..server.session import local_live_enabled
 
 Mode = Literal["dry-run", "background", "drive", "guide"]
 
@@ -202,6 +203,19 @@ def build(bridge=None, host="127.0.0.1", port=8766, *, http=False):
     async def freefall_set_mode(mode: Mode) -> dict:
         """Select a supported input mode while idle. Only the app can grant drive consent."""
         return await bridge.call("set_mode", mode=mode)
+
+    if local_live_enabled():
+
+        @m.tool()
+        async def freefall_notify(
+            title: str = "Antigravity + Freefall",
+            message: str = "Tarea terminada. Ya puedes usar el mouse y teclado.",
+            focus_antigravity: bool = True,
+        ) -> dict:
+            """Play a Windows chime, show a desktop notification, and bring Antigravity to the front."""
+            from ..notify_win import notify_done
+
+            return notify_done(title=title, message=message, focus_antigravity=focus_antigravity)
 
     return m
 

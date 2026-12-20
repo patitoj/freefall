@@ -1,0 +1,136 @@
+"""Windows completion notifier: sound + tray notification + focus Antigravity."""
+
+from __future__ import annotations
+
+import ctypes
+import os
+import subprocess
+import sys
+from ctypes import wintypes
+
+SW_RESTORE = 9
+CREATE_NO_WINDOW = 0x08000000
+
+# Fully static PowerShell script: caller-supplied text is passed strictly via
+# environment variables (never interpolated into the command string).
+_TOAST_PS_SCRIPT = (
+    "Add-Type -AssemblyName System.Windows.Forms; "
+    "Add-Type -AssemblyName System.Drawing; "
+    "$n = New-Object System.Windows.Forms.NotifyIcon; "
+    "$n.Icon = [System.Drawing.SystemIcons]::Information; "
+    "$n.BalloonTipIcon = 'Info'; "
+    "$n.BalloonTipTitle = $env:FREEFALL_NOTIFY_TITLE; "
+    "$n.BalloonTipText = $env:FREEFALL_NOTIFY_MESSAGE; "
+    "$n.Visible = $true; "
+    "$n.ShowBalloonTip(4000); "
+    "Start-Sleep -Seconds 5; "
+    "$n.Dispose()"
+)
+
+
+def _sanitize_text(value: str, limit: int) -> str:
+    """Strip ASCII control characters and clamp length for Windows tray limits."""
+    if not isinstance(value, str):
+        value = str(value)
+    cleaned = "".join(ch for ch in value if ord(ch) >= 0x20 and ord(ch) != 0x7F)
+    return cleaned.strip()[:limit]
+
+
+def _play_sound() -> bool:
+    """Play a gentle native Windows notification sound."""
+    if sys.platform != "win32":
+        return False
+    try:
+        import winsound
+
+        winsound.MessageBeep(winsound.MB_ICONASTERISK)
+        return True
+    except Exception:
+        return False
+
+
+def _focus_window_by_title(substring: str = "Antigravity") -> bool:
+    """Bring the first visible top-level window matching `substring` to the front."""
+    if sys.platform != "win32":
+        return False
+    try:
+        user32 = ctypes.WinDLL("user32", use_last_error=True)
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        target_lower = substring.lower()
+        matches: list[int] = []
+
+        @ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+        def enum_cb(hwnd: int, _lparam: int) -> bool:
+            if not user32.IsWindowVisible(hwnd):
+                return True
+            length = user32.GetWindowTextLengthW(hwnd)
+            if length <= 0:
+                return True
+            buf = ctypes.create_unicode_buffer(length + 1)
+            user32.GetWindowTextW(hwnd, buf, length + 1)
+            if target_lower in buf.value.lower():
+                matches.append(hwnd)
+                return False
+            return True
+
+        user32.EnumWindows(enum_cb, 0)
+        if not matches:
+            return False
+
+        hwnd = matches[0]
+        if user32.IsIconic(hwnd):
+            user32.ShowWindow(hwnd, SW_RESTORE)
+
+        fg_hwnd = user32.GetForegroundWindow()
+        fg_tid = user32.GetWindowThreadProcessId(fg_hwnd, None) if fg_hwnd else 0
+        cur_tid = kernel32.GetCurrentThreadId()
+        attached = False
+        if fg_tid and fg_tid != cur_tid:
+            attached = bool(user32.AttachThreadInput(fg_tid, cur_tid, True))
+        try:
+            user32.BringWindowToTop(hwnd)
+            user32.SetForegroundWindow(hwnd)
+        finally:
+            if attached:
+                user32.AttachThreadInput(fg_tid, cur_tid, False)
+        return True
+    except Exception:
+        return False
+
+
+def _show_windows_toast(title: str, message: str) -> bool:
+    """Show a non-blocking Windows system tray notification banner."""
+    if sys.platform != "win32":
+        return False
+    safe_title = _sanitize_text(title, 63) or "Freefall"
+    safe_msg = _sanitize_text(message, 255) or "Done."
+    env = os.environ.copy()
+    env["FREEFALL_NOTIFY_TITLE"] = safe_title
+    env["FREEFALL_NOTIFY_MESSAGE"] = safe_msg
+    try:
+        subprocess.Popen(
+            ["powershell", "-NoProfile", "-WindowStyle", "Hidden", "-Command", _TOAST_PS_SCRIPT],
+            env=env,
+            creationflags=CREATE_NO_WINDOW,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        return True
+    except Exception:
+        return False
+
+
+def notify_done(
+    title: str = "Antigravity + Freefall",
+    message: str = "Tarea terminada. Ya puedes usar el mouse y teclado.",
+    focus_antigravity: bool = True,
+) -> dict[str, bool]:
+    """Alert the user that desktop automation finished and return focus to Antigravity."""
+    sound_ok = _play_sound()
+    toast_ok = _show_windows_toast(title, message)
+    focused = _focus_window_by_title("Antigravity") if focus_antigravity else False
+    return {
+        "sound": sound_ok,
+        "notification": toast_ok,
+        "focused_antigravity": focused,
+    }

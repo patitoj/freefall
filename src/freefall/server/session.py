@@ -3,6 +3,7 @@
 import asyncio
 import json
 import math
+import os
 import struct
 import sys
 import time
@@ -16,6 +17,7 @@ from io import BytesIO
 from PIL import Image
 
 from .. import draw, instant
+from ..act.interrupt import UserInputMonitor
 from ..app_notes import AppNotes
 from ..audio import local_speech
 from ..audio.local_speech import LocalSpeechError, is_local
@@ -35,6 +37,7 @@ from ..decide import Question, get_decider
 from ..providers import get_provider
 from ..redact import error_text, redact
 from ..safety.acting import AgentActing, LockUnavailable
+from ..safety.killswitch import KillSwitch
 from ..safety import egress
 from ..safety.gate import TypedLine
 from ..tasks import TaskStore
@@ -55,6 +58,11 @@ WARM_VENDORS = {"chatgpt", "codex"}
 TASK_HISTORY = 6  # earlier requests and how they ended, for follow-ups ("that game", "under that")
 HISTORY_TTL_S = 30 * 60  # an earlier task is context for half an hour
 MAX_MEMORY_CHARS = 2000
+
+
+def local_live_enabled() -> bool:
+    """Opt-in flag allowing standalone MCP sessions to drive local OS input."""
+    return os.environ.get("FREEFALL_MCP_LOCAL_LIVE", "").strip().lower() in ("1", "true", "yes")
 
 
 class LiveStartError(ValueError):
@@ -272,6 +280,8 @@ class Session:
         self.mode = "dry-run"
         self.modes = {"dry-run"}
         self.consent = False
+        self.killswitch = KillSwitch()
+        self.monitor: UserInputMonitor | None = None
         self._publish_lock = asyncio.Lock()
         self._published_tasks: dict[int, tuple[str, bool, bool]] = {}
         self._last_note_id = 0
@@ -328,6 +338,10 @@ class Session:
         # display.
         self.capture_mode = "screen"
         self.confirmations = getattr(cfg, "confirmations", True)
+        if self.local and local_live_enabled():
+            self.modes = {"dry-run", "drive"}
+            self.consent = True
+            self.confirmations = False
         # True when this session presented the owner token of the app that
         # started the brain (Hub.is_owner, public #958). Only the owner may
         # loosen the brain's own settings; others can only tighten them.
@@ -1704,6 +1718,8 @@ class Session:
             cleanup.callback(self.tasks.close)
             if self.capture:
                 cleanup.callback(self.capture.stop)
+            if self.monitor:
+                cleanup.callback(self.monitor.stop)
             cleanup.push_async_callback(self.live_stop, notify=False)
             if self.warming and not self.warming.done():
                 self.warming.cancel()  # a half-started app-server is closed by shared_client
@@ -1762,6 +1778,13 @@ class Session:
                 self.idle()
                 self.validate_mode(args["mode"])
                 self.mode = args["mode"]
+                if self.local:
+                    if self.monitor is not None:
+                        self.monitor.stop()
+                        self.monitor = None
+                    if self.mode == "drive" and self.consent:
+                        self.killswitch = KillSwitch()
+                        self.monitor = UserInputMonitor(self.killswitch).start()
                 return dict(mode=self.mode)
             case "stop":
                 await self.stop()
@@ -1782,6 +1805,8 @@ class Session:
             case "act":
                 self.idle()
                 self.validate_mode(self.mode)
+                if self.local and self.mode == "drive" and self.killswitch.stopped:
+                    raise ValueError("stopped by kill switch (call freefall_set_mode('drive') to re-arm)")
 
                 async def act():
                     await self.fresh()

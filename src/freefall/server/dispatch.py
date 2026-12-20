@@ -9,6 +9,7 @@ from io import BytesIO
 
 from PIL import Image
 from .. import draw
+from ..act.backend import make_input_backend
 from ..act.quartz import DryRunBackend
 from ..act.executor import Executor, ExecResult
 from ..brain.loop import STOPPED_BEFORE_SEND, Brain
@@ -260,7 +261,12 @@ def scripted(spec: str | None) -> bool:
 
 class WireSink(Executor):
     def __init__(self, session, scripted=False):
-        super().__init__(DryRunBackend(), session.clock)
+        local_live = bool(session.local and session.mode == "drive" and session.consent and not scripted)
+        backend = make_input_backend(True) if local_live else DryRunBackend()
+        killswitch = getattr(session, "killswitch", None) if local_live else None
+        super().__init__(backend, session.clock, killswitch=killswitch, live=local_live)
+        if local_live and getattr(session, "monitor", None) is not None:
+            self.user_event_count = lambda: session.monitor.user_events
         self.s = session
         # Set when a scripted planner drives this sink: its lines never leave dry-run.
         self.scripted = scripted
