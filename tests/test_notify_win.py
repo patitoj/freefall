@@ -48,6 +48,17 @@ class TestNotifyWin(unittest.TestCase):
             # Control characters stripped and values delivered via env
             self.assertEqual(env["FREEFALL_NOTIFY_TITLE"], "'; calc.exe; $(whoami)")
             self.assertEqual(env["FREEFALL_NOTIFY_MESSAGE"], '" & start notepad `whoami`')
+            self.assertIn("-NonInteractive", cmd)
+
+    def test_non_windows_channels_return_false(self):
+        with patch("freefall.notify_win.sys.platform", "linux"):
+            self.assertEqual(notify_done(), {"sound": False, "notification": False, "focused_antigravity": False})
+
+    def test_powershell_exe_uses_system32_when_present(self):
+        with patch("freefall.notify_win.os.path.isfile", return_value=True):
+            exe = notify_win._powershell_exe()
+            self.assertTrue(exe.lower().endswith(r"\system32\windowspowershell\v1.0\powershell.exe"))
+
 
 
 if __name__ == "__main__":

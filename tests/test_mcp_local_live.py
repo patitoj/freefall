@@ -38,6 +38,7 @@ class TestMcpLocalLive(unittest.IsolatedAsyncioTestCase):
         fake_backend = MagicMock()
         fake_monitor = MagicMock()
         fake_monitor.start.return_value = fake_monitor
+        fake_monitor.error = None
         fake_monitor.user_events = 0
         with (
             patch.dict(os.environ, {"FREEFALL_MCP_LOCAL_LIVE": "1"}, clear=False),
@@ -84,6 +85,7 @@ class TestMcpLocalLive(unittest.IsolatedAsyncioTestCase):
     async def test_killswitch_blocks_act_until_rearmed(self):
         fake_monitor = MagicMock()
         fake_monitor.start.return_value = fake_monitor
+        fake_monitor.error = None
         with (
             patch.dict(os.environ, {"FREEFALL_MCP_LOCAL_LIVE": "1"}, clear=False),
             patch("freefall.server.session.UserInputMonitor", return_value=fake_monitor),

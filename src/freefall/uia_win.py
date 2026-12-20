@@ -18,6 +18,7 @@ from ctypes import wintypes
 from typing import Any
 
 from ._win32 import ensure_dpi_aware
+from .notify_win import _powershell_exe
 from .types import DisplayGeometry
 
 CREATE_NO_WINDOW = 0x08000000
@@ -283,7 +284,7 @@ def inspect_foreground_elements(
 
     try:
         proc = subprocess.run(
-            ["powershell", "-NoProfile", "-WindowStyle", "Hidden", "-Command", _UIA_PS_SCRIPT],
+            [_powershell_exe(), "-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", _UIA_PS_SCRIPT],
             env=env,
             capture_output=True,
             text=True,

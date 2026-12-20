@@ -342,7 +342,8 @@ class Session:
         if self.local and local_live_enabled():
             self.modes = {"dry-run", "drive"}
             self.consent = True
-            self.confirmations = False
+            strict_confirm = os.environ.get("FREEFALL_MCP_STRICT_CONFIRM", "").strip().lower() in ("1", "true", "yes")
+            self.confirmations = strict_confirm
         # True when this session presented the owner token of the app that
         # started the brain (Hub.is_owner, public #958). Only the owner may
         # loosen the brain's own settings; others can only tighten them.
@@ -1858,7 +1859,12 @@ class Session:
                         self.monitor = None
                     if self.mode == "drive" and self.consent:
                         self.killswitch = KillSwitch()
-                        self.monitor = UserInputMonitor(self.killswitch).start()
+                        monitor = UserInputMonitor(self.killswitch).start()
+                        if getattr(monitor, "error", None):
+                            monitor.stop()
+                            self.mode = "dry-run"
+                            raise ValueError(f"cannot enter drive mode without kill switch: {monitor.error}")
+                        self.monitor = monitor
                 return dict(mode=self.mode)
             case "stop":
                 await self.stop()

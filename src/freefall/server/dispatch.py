@@ -1,8 +1,10 @@
 """Per-run bridge from the streaming planner to an acknowledging client."""
 
+import asyncio
 import base64
 import math
 import os
+import sys
 import uuid
 from contextlib import suppress
 from io import BytesIO
@@ -178,19 +180,48 @@ class WireGate(SafetyGate):
             else (verdict.reason if verdict.reason.startswith("the focused element") else "")
         )
         what = f"{cmd.raw} ({target})" if target else describe_command(cmd)
-        approved = await s.request(
-            key,
-            "confirm.request",
-            60,
-            confirm_id=key,
-            cmd_id=s.cmd_id,
-            summary=what + (" (held: " + ", ".join(sorted(self.held)) + ")" if self.held else ""),
-            countdown_s=60,
-        )
+        summary = what + (" (held: " + ", ".join(sorted(self.held)) + ")" if self.held else "")
+        if s.local and s.mode == "drive" and sys.platform == "win32":
+            from ..confirm_win import confirm_action_win
+
+            approved = await asyncio.to_thread(confirm_action_win, summary)
+        else:
+            approved = await s.request(
+                key,
+                "confirm.request",
+                60,
+                confirm_id=key,
+                cmd_id=s.cmd_id,
+                summary=summary,
+                countdown_s=60,
+            )
         await s.label("Working")
         return approved is True
 
     async def finalize(self, cmd, v):
+        # In standalone Windows local-live MCP mode, keep smooth non-modal typing
+        # while still requiring the native confirmation dialog for high-risk actions
+        # (delete/close/quit/shell/credentials/payment/send), even when general
+        # unknown-focus confirmations are off.
+        if (
+            self.s.local
+            and self.s.mode == "drive"
+            and not self.confirmations
+            and v.action == "confirm"
+            and any(
+                kw in (v.reason or "").lower()
+                for kw in ("delete", "erase", "remove", "quit", "close", "shell", "credential", "password", "payment", "purchase", "send")
+            )
+        ):
+            approved = await self.ask(cmd, v)
+            if not approved:
+                from ..safety.gate import Verdict
+
+                v = Verdict("deny", f"declined by user ({v.reason})", v.risk, v.decision_ms, v.backend)
+            else:
+                from ..safety.gate import Verdict
+
+                v = Verdict("allow", f"confirmed by user ({v.reason})", v.risk, v.decision_ms, v.backend)
         v = self.ordered_verdict(cmd, v)
         s = self.s
         await s.emit(

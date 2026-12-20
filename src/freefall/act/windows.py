@@ -7,6 +7,7 @@ tell agent input from real user input, like kCGEventSourceUserData on macOS.
 from __future__ import annotations
 
 import ctypes
+import os
 import time
 from ctypes import wintypes
 
@@ -111,6 +112,14 @@ def normalize_absolute(x: float, y: float, left: int, top: int, width: int, heig
 # (clients/windows/src/keys.rs TYPE_GAP_MS, public #939).
 TYPE_GAP_S = 0.015
 
+# Clipboard-paste acceleration for longer strings (preserves existing text
+# clipboard; falls back to per-character VkKeyScanExW if clipboard holds
+# non-text data such as an image/files, is locked, or FREEFALL_WINDOWS_NO_PASTE=1).
+PASTE_THRESHOLD = 24
+PASTE_SETTLE_S = 0.04
+CF_UNICODETEXT = 13
+GMEM_MOVEABLE = 0x0002
+
 # Canonical key names from act/keys.py -> Windows virtual-key codes.
 VK_NAMES: dict[str, int] = {}
 for _ch in "abcdefghijklmnopqrstuvwxyz":
@@ -192,6 +201,7 @@ class WindowsBackend:
     def __init__(self) -> None:
         ensure_dpi_aware()
         self._user32 = ctypes.WinDLL("user32", use_last_error=True)
+        self._kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
         self._user32.SendInput.argtypes = [wintypes.UINT, ctypes.POINTER(INPUT), ctypes.c_int]
         self._user32.SendInput.restype = wintypes.UINT
         self._user32.GetForegroundWindow.argtypes = []
@@ -202,6 +212,28 @@ class WindowsBackend:
         self._user32.GetKeyboardLayout.restype = wintypes.HKL
         self._user32.VkKeyScanExW.argtypes = [wintypes.WCHAR, wintypes.HKL]
         self._user32.VkKeyScanExW.restype = ctypes.c_short
+        self._user32.OpenClipboard.argtypes = [wintypes.HWND]
+        self._user32.OpenClipboard.restype = wintypes.BOOL
+        self._user32.CloseClipboard.argtypes = []
+        self._user32.CloseClipboard.restype = wintypes.BOOL
+        self._user32.EmptyClipboard.argtypes = []
+        self._user32.EmptyClipboard.restype = wintypes.BOOL
+        self._user32.CountClipboardFormats.argtypes = []
+        self._user32.CountClipboardFormats.restype = ctypes.c_int
+        self._user32.IsClipboardFormatAvailable.argtypes = [wintypes.UINT]
+        self._user32.IsClipboardFormatAvailable.restype = wintypes.BOOL
+        self._user32.GetClipboardData.argtypes = [wintypes.UINT]
+        self._user32.GetClipboardData.restype = wintypes.HANDLE
+        self._user32.SetClipboardData.argtypes = [wintypes.UINT, wintypes.HANDLE]
+        self._user32.SetClipboardData.restype = wintypes.HANDLE
+        self._kernel32.GlobalAlloc.argtypes = [wintypes.UINT, ctypes.c_size_t]
+        self._kernel32.GlobalAlloc.restype = wintypes.HGLOBAL
+        self._kernel32.GlobalLock.argtypes = [wintypes.HGLOBAL]
+        self._kernel32.GlobalLock.restype = ctypes.c_void_p
+        self._kernel32.GlobalUnlock.argtypes = [wintypes.HGLOBAL]
+        self._kernel32.GlobalUnlock.restype = wintypes.BOOL
+        self._kernel32.GlobalFree.argtypes = [wintypes.HGLOBAL]
+        self._kernel32.GlobalFree.restype = wintypes.HGLOBAL
 
     def _dispatch(self, inputs: list[INPUT]) -> None:
         if not inputs:
@@ -245,6 +277,89 @@ class WindowsBackend:
         hwnd = get_fg()
         tid = get_tid(hwnd, None) if hwnd else 0
         return get_hkl(tid)
+
+    def _set_clipboard_unicode(self, text: str) -> bool:
+        """Write UTF-16LE NUL-terminated text to an already-open clipboard."""
+        encoded = (text + "\x00").encode("utf-16-le")
+        hmem = self._kernel32.GlobalAlloc(GMEM_MOVEABLE, len(encoded))
+        if not hmem:
+            return False
+        ptr = self._kernel32.GlobalLock(hmem)
+        if not ptr:
+            self._kernel32.GlobalFree(hmem)
+            return False
+        try:
+            ctypes.memmove(ptr, encoded, len(encoded))
+        finally:
+            self._kernel32.GlobalUnlock(hmem)
+        self._user32.EmptyClipboard()
+        if not self._user32.SetClipboardData(CF_UNICODETEXT, hmem):
+            self._kernel32.GlobalFree(hmem)
+            return False
+        return True
+
+    def _try_clipboard_paste(self, text: str) -> bool:
+        """Paste longer text via Ctrl+V while preserving any existing plain-text clipboard.
+        Never clobbers non-text clipboard contents (images, files) — returns False so the
+        caller falls back to per-character typing."""
+        if (
+            len(text) < PASTE_THRESHOLD
+            or "\t" in text
+            or os.environ.get("FREEFALL_WINDOWS_NO_PASTE", "").strip().lower() in ("1", "true", "yes")
+        ):
+            return False
+        k32 = getattr(self, "_kernel32", None)
+        u32 = self._user32
+        if k32 is None or not hasattr(u32, "OpenClipboard"):
+            return False
+
+        had_text = False
+        saved_text: str | None = None
+        if not u32.OpenClipboard(None):
+            return False
+        try:
+            has_unicode = bool(u32.IsClipboardFormatAvailable(CF_UNICODETEXT))
+            fmt_count = int(u32.CountClipboardFormats())
+            if fmt_count > 0 and not has_unicode:
+                return False  # preserve user's copied image/files
+            if has_unicode:
+                handle = u32.GetClipboardData(CF_UNICODETEXT)
+                if handle:
+                    ptr = k32.GlobalLock(handle)
+                    if ptr:
+                        try:
+                            saved_text = ctypes.wstring_at(ptr)
+                            had_text = True
+                        finally:
+                            k32.GlobalUnlock(handle)
+            win_text = text.replace("\n", "\r\n")
+            if not self._set_clipboard_unicode(win_text):
+                return False
+        except Exception:
+            return False
+        finally:
+            u32.CloseClipboard()
+
+        try:
+            self._dispatch(
+                self._vk_inputs(VK_NAMES["control"], up=False)
+                + self._vk_inputs(VK_NAMES["v"], up=False)
+                + self._vk_inputs(VK_NAMES["v"], up=True)
+                + self._vk_inputs(VK_NAMES["control"], up=True)
+            )
+            time.sleep(PASTE_SETTLE_S)
+            return True
+        finally:
+            if u32.OpenClipboard(None):
+                try:
+                    if had_text and saved_text is not None:
+                        self._set_clipboard_unicode(saved_text)
+                    else:
+                        u32.EmptyClipboard()
+                except Exception:
+                    pass
+                finally:
+                    u32.CloseClipboard()
 
     def _char_inputs(self, ch: str, hkl) -> list[INPUT]:
         """Prefer real virtual-key events via VkKeyScanExW over KEYEVENTF_UNICODE.
@@ -319,6 +434,8 @@ class WindowsBackend:
             return
         if e.kind == "unicode":
             text = (e.text or "").replace("\r\n", "\n")
+            if self._try_clipboard_paste(text):
+                return
             hkl = self._foreground_hkl()
             for n, ch in enumerate(text):
                 if n:

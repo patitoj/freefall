@@ -10,6 +10,7 @@ from ctypes import wintypes
 
 SW_RESTORE = 9
 CREATE_NO_WINDOW = 0x08000000
+PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
 
 # Fully static PowerShell script: caller-supplied text is passed strictly via
 # environment variables (never interpolated into the command string).
@@ -26,6 +27,13 @@ _TOAST_PS_SCRIPT = (
     "Start-Sleep -Seconds 5; "
     "$n.Dispose()"
 )
+
+
+def _powershell_exe() -> str:
+    """Resolve the full System32 Windows PowerShell path to avoid PATH hijacking (CWE-427)."""
+    sys_root = os.environ.get("SystemRoot") or r"C:\Windows"
+    candidate = os.path.join(sys_root, "System32", "WindowsPowerShell", "v1.0", "powershell.exe")
+    return candidate if os.path.isfile(candidate) else "powershell"
 
 
 def _sanitize_text(value: str, limit: int) -> str:
@@ -49,15 +57,47 @@ def _play_sound() -> bool:
         return False
 
 
+def _process_basename(kernel32, pid: int) -> str:
+    if pid <= 0:
+        return ""
+    handle = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+    if not handle:
+        return ""
+    try:
+        size = wintypes.DWORD(512)
+        buf = ctypes.create_unicode_buffer(size.value)
+        if kernel32.QueryFullProcessImageNameW(handle, 0, buf, ctypes.byref(size)):
+            return os.path.basename(buf.value).lower()
+    finally:
+        kernel32.CloseHandle(handle)
+    return ""
+
+
 def _focus_window_by_title(substring: str = "Antigravity") -> bool:
-    """Bring the first visible top-level window matching `substring` to the front."""
+    """Bring the Antigravity window to the front. Prefers matching the actual
+    Antigravity.exe process so browser tabs or documents containing the word
+    'Antigravity' do not steal focus; falls back to title match."""
     if sys.platform != "win32":
         return False
     try:
         user32 = ctypes.WinDLL("user32", use_last_error=True)
         kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+        kernel32.OpenProcess.restype = wintypes.HANDLE
+        kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+        kernel32.CloseHandle.restype = wintypes.BOOL
+        kernel32.QueryFullProcessImageNameW.argtypes = [
+            wintypes.HANDLE,
+            wintypes.DWORD,
+            wintypes.LPWSTR,
+            ctypes.POINTER(wintypes.DWORD),
+        ]
+        kernel32.QueryFullProcessImageNameW.restype = wintypes.BOOL
+
         target_lower = substring.lower()
-        matches: list[int] = []
+        target_exe = f"{target_lower}.exe"
+        proc_matches: list[int] = []
+        title_matches: list[int] = []
 
         @ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
         def enum_cb(hwnd: int, _lparam: int) -> bool:
@@ -68,16 +108,22 @@ def _focus_window_by_title(substring: str = "Antigravity") -> bool:
                 return True
             buf = ctypes.create_unicode_buffer(length + 1)
             user32.GetWindowTextW(hwnd, buf, length + 1)
-            if target_lower in buf.value.lower():
-                matches.append(hwnd)
+            title = buf.value.lower()
+            if target_lower not in title:
+                return True
+            pid = wintypes.DWORD(0)
+            user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+            if _process_basename(kernel32, int(pid.value)) == target_exe:
+                proc_matches.append(hwnd)
                 return False
+            title_matches.append(hwnd)
             return True
 
         user32.EnumWindows(enum_cb, 0)
-        if not matches:
+        hwnd = proc_matches[0] if proc_matches else (title_matches[0] if title_matches else 0)
+        if not hwnd:
             return False
 
-        hwnd = matches[0]
         if user32.IsIconic(hwnd):
             user32.ShowWindow(hwnd, SW_RESTORE)
 
@@ -109,7 +155,7 @@ def _show_windows_toast(title: str, message: str) -> bool:
     env["FREEFALL_NOTIFY_MESSAGE"] = safe_msg
     try:
         subprocess.Popen(
-            ["powershell", "-NoProfile", "-WindowStyle", "Hidden", "-Command", _TOAST_PS_SCRIPT],
+            [_powershell_exe(), "-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", _TOAST_PS_SCRIPT],
             env=env,
             creationflags=CREATE_NO_WINDOW,
             stdout=subprocess.DEVNULL,
