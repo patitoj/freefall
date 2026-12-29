@@ -212,6 +212,8 @@ class WindowsBackend:
         self._user32.GetKeyboardLayout.restype = wintypes.HKL
         self._user32.VkKeyScanExW.argtypes = [wintypes.WCHAR, wintypes.HKL]
         self._user32.VkKeyScanExW.restype = ctypes.c_short
+        self._user32.GetKeyState.argtypes = [ctypes.c_int]
+        self._user32.GetKeyState.restype = ctypes.c_short
         self._user32.OpenClipboard.argtypes = [wintypes.HWND]
         self._user32.OpenClipboard.restype = wintypes.BOOL
         self._user32.CloseClipboard.argtypes = []
@@ -401,15 +403,24 @@ class WindowsBackend:
                 finally:
                     u32.CloseClipboard()
 
-    def _char_inputs(self, ch: str, hkl) -> list[INPUT]:
+    def _caps_lock_on(self) -> bool:
+        """True when Caps Lock (VK_CAPITAL) is currently toggled on."""
+        get_key_state = getattr(self._user32, "GetKeyState", None)
+        if get_key_state is None:
+            return False
+        return bool(int(get_key_state(VK_NAMES["capslock"])) & 1)
+
+    def _char_inputs(self, ch: str, hkl, *, caps_lock: bool = False) -> list[INPUT]:
         """Prefer real virtual-key events via VkKeyScanExW over KEYEVENTF_UNICODE.
         Windows 11 Notepad coalesces queued VK_PACKET (KEYEVENTF_UNICODE) events
         into the latest character when its UI thread stalls briefly; real VK
         events with Shift/AltGr do not suffer from VK_PACKET overwriting.
-        Falls back to UTF-16 KEYEVENTF_UNICODE for non-BMP characters (emojis),
-        unmapped/dead-key characters, or when no keyboard layout is available."""
+        Falls back to UTF-16 KEYEVENTF_UNICODE when Caps Lock is toggled on (so
+        virtual keys never invert letter case without toggling the user's Caps
+        Lock), for non-BMP characters (emojis), unmapped/dead-key characters,
+        or when no keyboard layout is available."""
         vk_scan = getattr(self._user32, "VkKeyScanExW", None)
-        if hkl is not None and vk_scan is not None and len(ch) == 1 and ord(ch) <= 0xFFFF:
+        if not caps_lock and hkl is not None and vk_scan is not None and len(ch) == 1 and ord(ch) <= 0xFFFF:
             vk_res = int(vk_scan(ch, hkl))
             if vk_res != -1:
                 vk = vk_res & 0xFF
@@ -476,7 +487,8 @@ class WindowsBackend:
             text = (e.text or "").replace("\r\n", "\n")
             if self._try_clipboard_paste(text):
                 return
-            hkl = self._foreground_hkl()
+            caps_lock = self._caps_lock_on()
+            hkl = None if caps_lock else self._foreground_hkl()
             for n, ch in enumerate(text):
                 if n:
                     time.sleep(TYPE_GAP_S)
@@ -484,7 +496,7 @@ class WindowsBackend:
                 if vk is not None:
                     inputs = self._vk_inputs(vk, up=False) + self._vk_inputs(vk, up=True)
                 else:
-                    inputs = self._char_inputs(ch, hkl)
+                    inputs = self._char_inputs(ch, hkl, caps_lock=caps_lock)
                 self._dispatch(inputs)
             if text:
                 time.sleep(0.004)
