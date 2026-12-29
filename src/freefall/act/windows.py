@@ -425,19 +425,16 @@ class WindowsBackend:
             if vk_res != -1:
                 vk = vk_res & 0xFF
                 shift_state = (vk_res >> 8) & 0xFF
-                # Only use direct VK path for plain / Shift / Ctrl+Alt (AltGr) combos.
-                if shift_state in (0, 1, 6):
+                # Only use direct VK path for plain and Shift characters.
+                # AltGr combos (shift_state == 6, Ctrl+Alt) fall back to
+                # KEYEVENTF_UNICODE so synthetic LCTRL+LALT never triggers
+                # Ctrl+Alt application shortcuts (e.g. Notepad headings/Copilot).
+                if shift_state in (0, 1):
                     inputs: list[INPUT] = []
                     if shift_state & 1:
                         inputs.extend(self._vk_inputs(VK_NAMES["shift"], up=False))
-                    if shift_state == 6:
-                        inputs.extend(self._vk_inputs(VK_NAMES["control"], up=False))
-                        inputs.extend(self._vk_inputs(VK_NAMES["option"], up=False))
                     inputs.extend(self._vk_inputs(vk, up=False))
                     inputs.extend(self._vk_inputs(vk, up=True))
-                    if shift_state == 6:
-                        inputs.extend(self._vk_inputs(VK_NAMES["option"], up=True))
-                        inputs.extend(self._vk_inputs(VK_NAMES["control"], up=True))
                     if shift_state & 1:
                         inputs.extend(self._vk_inputs(VK_NAMES["shift"], up=True))
                     return inputs

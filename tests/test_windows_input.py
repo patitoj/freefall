@@ -383,6 +383,8 @@ def test_unicode_prefers_vkkeyscan_for_bmp_and_falls_back_for_emoji(monkeypatch)
             return 0x41  # plain 'A' VK
         if ch == "A":
             return 0x0141  # Shift + 'A' VK
+        if ch == "@":
+            return 0x0632  # AltGr (Ctrl+Alt) + '2' on Spanish layout
         return -1
 
     b = W.WindowsBackend.__new__(W.WindowsBackend)
@@ -396,15 +398,17 @@ def test_unicode_prefers_vkkeyscan_for_bmp_and_falls_back_for_emoji(monkeypatch)
     b._dispatch = dispatched.extend
     monkeypatch.setattr(W.time, "sleep", lambda _: None)
 
-    b.post(OSEvent("unicode", text="aA😀"))
+    b.post(OSEvent("unicode", text="aA@😀"))
 
     # VkKeyScanExW is called for BMP characters only, never for non-BMP emojis.
-    assert scanned == [("a", 0x040A), ("A", 0x040A)]
-    # 'a' -> 2 VK events; 'A' -> 4 VK events (Shift down/up + A down/up); '😀' -> 4 UTF-16 events.
-    assert len(dispatched) == 10
+    assert scanned == [("a", 0x040A), ("A", 0x040A), ("@", 0x040A)]
+    # 'a' -> 2 VK events; 'A' -> 4 VK events; '@' (AltGr shift_state=6) -> 2 UTF-16 events; '😀' -> 4 UTF-16 events.
+    assert len(dispatched) == 12
     assert [d.ki.wVk for d in dispatched[:2]] == [0x41, 0x41]
     assert [d.ki.wVk for d in dispatched[2:6]] == [W.VK_NAMES["shift"], 0x41, 0x41, W.VK_NAMES["shift"]]
-    assert [d.ki.wScan for d in dispatched[6:]] == [0xD83D, 0xD83D, 0xDE00, 0xDE00]
+    assert [d.ki.wScan for d in dispatched[6:8]] == [ord("@"), ord("@")]
+    assert all(d.ki.wVk == 0 and (d.ki.dwFlags & W.KEYEVENTF_UNICODE) for d in dispatched[6:8])
+    assert [d.ki.wScan for d in dispatched[8:]] == [0xD83D, 0xD83D, 0xDE00, 0xDE00]
 
 
 def test_unicode_falls_back_to_utf16_when_caps_lock_is_on(monkeypatch):
